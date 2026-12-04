@@ -51,7 +51,8 @@ Return only the JSON object.`;
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify({
-        model: 'claude-sonnet-4-5',
+        model: 'claude-sonnet-5-5',
+        thinking: { type: 'between_tools' },
         max_tokens: 300,
         system,
         messages: [{ role: 'user', content: transcript }],
@@ -65,7 +66,7 @@ Return only the JSON object.`;
     }
 
     const data = await response.json();
-    const text = data.content?.[0]?.text || '';
+    const text = data.content?.find((b) => b.type === 'text')?.text || '';
     const clean = text.replace(/```json|```/g, '').trim();
 
     let parsed;

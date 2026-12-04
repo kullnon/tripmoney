@@ -89,7 +89,8 @@ Tone: conversational, smart, like a well-traveled friend who knows money. Each s
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify({
-        model: 'claude-sonnet-4-5',
+        model: 'claude-sonnet-5-5',
+        thinking: { type: 'between_tools' },
         max_tokens: 1500,
         messages: [{ role: 'user', content: prompt }],
       }),
@@ -100,7 +101,7 @@ Tone: conversational, smart, like a well-traveled friend who knows money. Each s
     }
 
     const data = await response.json();
-    const text = data.content?.[0]?.text || '';
+    const text = data.content?.find((b) => b.type === 'text')?.text || '';
     const clean = text.replace(/```json|```/g, '').trim();
     const parsed = JSON.parse(clean);
 
