@@ -6,6 +6,9 @@ import { getServiceClient } from '../lib/supabase.js';
 import { pickKeyword, slugify } from '../lib/seo-keywords.js';
 import { planKeyword } from '../lib/keyword-planner.js';
 
+// A generation can take a minute or more, and a retry doubles that.
+export const config = { maxDuration: 300 };
+
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || '';
 const CRON_SECRET = process.env.CRON_SECRET || '';
 const AUTHORS = ['marcus-chen'];
@@ -119,40 +122,12 @@ ARTICLE REQUIREMENTS:
 - DO NOT mention TropicAtlas or any other Maestro property
 - DO NOT include images or image tags`;
 
-    const response = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': ANTHROPIC_API_KEY,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model: 'claude-sonnet-5-5',
-        thinking: { type: 'between_tools' },
-        max_tokens: 4096,
-        messages: [{ role: 'user', content: prompt }],
-      }),
-    });
-
-    if (!response.ok) {
-      const errText = await response.text();
-      console.error('Anthropic API error:', errText);
-      return res
-        .status(500)
-        .json({ ok: false, error: `AI generation failed: ${response.status} ${errText.slice(0, 200)}` });
+    const gen = await generatePost(prompt);
+    if (!gen.ok) {
+      console.error('[blog-generate] generation failed:', JSON.stringify(gen.attempts));
+      return res.status(500).json({ ok: false, error: gen.error, attempts: gen.attempts });
     }
-
-    const data = await response.json();
-    const text = data.content?.find((b) => b.type === 'text')?.text || '';
-    const clean = text.replace(/```json|```/g, '').trim();
-
-    let parsed;
-    try {
-      parsed = JSON.parse(clean);
-    } catch (e) {
-      console.error('Failed to parse AI response:', clean.slice(0, 500));
-      return res.status(500).json({ ok: false, error: 'AI returned invalid JSON', parse_error: e.message, ai_response_preview: clean.slice(0, 500), ai_response_length: clean.length });
-    }
+    const parsed = gen.post;
 
     if (!parsed.title || !parsed.slug || !parsed.body_html) {
       return res.status(500).json({ ok: false, error: 'AI response missing required fields' });
@@ -206,4 +181,132 @@ ARTICLE REQUIREMENTS:
     console.error('Blog generate error:', e);
     return res.status(500).json({ ok: false, error: `Server error: ${e?.message || String(e)}` });
   }
+}
+
+// ---------------------------------------------------------------------------
+// AI generation: schema-constrained JSON, truncation-aware, retried.
+// ---------------------------------------------------------------------------
+
+const POST_SCHEMA = {
+  type: 'object',
+  properties: {
+    title: { type: 'string' },
+    slug: { type: 'string' },
+    excerpt: { type: 'string' },
+    meta_title: { type: 'string' },
+    meta_desc: { type: 'string' },
+    tags: { type: 'array', items: { type: 'string' } },
+    body_html: { type: 'string' },
+  },
+  required: ['title', 'slug', 'excerpt', 'meta_title', 'meta_desc', 'tags', 'body_html'],
+  additionalProperties: false,
+};
+
+// A 1800-word post is ~15k chars of HTML, ~4k tokens before the JSON wrapper
+// and escaping. 4096 truncated the longest ones mid-string. 16k leaves room;
+// a truncated attempt retries with 32k.
+const MAX_TOKENS = [16000, 32000, 32000];
+const MAX_ATTEMPTS = MAX_TOKENS.length;
+// Don't start an attempt that can't finish inside maxDuration (300s).
+const ATTEMPT_DEADLINE_MS = 170_000;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Strip fences/preamble and parse the outermost {...}. Throws on failure. */
+export function parsePostJson(text) {
+  const clean = String(text || '').replace(/```(?:json)?/gi, '').trim();
+  try {
+    return JSON.parse(clean);
+  } catch (first) {
+    const a = clean.indexOf('{');
+    const b = clean.lastIndexOf('}');
+    if (a !== -1 && b > a) return JSON.parse(clean.slice(a, b + 1));
+    throw first;
+  }
+}
+
+async function generatePost(prompt) {
+  const started = Date.now();
+  const attempts = [];
+
+  for (let i = 0; i < MAX_ATTEMPTS; i++) {
+    if (i > 0 && Date.now() - started > ATTEMPT_DEADLINE_MS) {
+      attempts.push({ attempt: i + 1, skipped: 'time budget spent' });
+      break;
+    }
+    const maxTokens = MAX_TOKENS[i];
+    const log = { attempt: i + 1, max_tokens: maxTokens };
+    attempts.push(log);
+
+    let response;
+    try {
+      response = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': ANTHROPIC_API_KEY,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model: 'claude-sonnet-5-5',
+          thinking: { type: 'between_tools' },
+          max_tokens: maxTokens,
+          output_config: { format: { type: 'json_schema', schema: POST_SCHEMA } },
+          messages: [{ role: 'user', content: prompt }],
+        }),
+      });
+    } catch (e) {
+      log.error = `network: ${e?.message || e}`;
+      await sleep(2000 * (i + 1));
+      continue;
+    }
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      log.status = response.status;
+      log.error = errText.slice(0, 300);
+      // 408/409/429/5xx/529 are worth another try; other 4xx are our request.
+      if ([408, 409, 429].includes(response.status) || response.status >= 500) {
+        const ra = Number(response.headers.get('retry-after'));
+        await sleep(Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 20000) : 3000 * (i + 1));
+        continue;
+      }
+      return { ok: false, error: `AI generation failed: ${response.status} ${log.error.slice(0, 200)}`, attempts };
+    }
+
+    const data = await response.json();
+    log.stop_reason = data.stop_reason;
+    log.output_tokens = data.usage?.output_tokens;
+
+    if (data.stop_reason === 'refusal') {
+      return { ok: false, error: 'AI declined to write this post (refusal)', attempts };
+    }
+    if (data.stop_reason === 'max_tokens') {
+      log.error = 'truncated at max_tokens';
+      continue;
+    }
+
+    const text = (data.content || [])
+      .filter((b) => b.type === 'text')
+      .map((b) => b.text)
+      .join('');
+    log.text_length = text.length;
+
+    let post;
+    try {
+      post = parsePostJson(text);
+    } catch (e) {
+      log.error = `invalid JSON: ${e.message}`;
+      log.preview = text.slice(0, 200);
+      continue;
+    }
+    if (!post?.title || !post?.slug || !post?.body_html) {
+      log.error = 'missing required fields';
+      continue;
+    }
+    return { ok: true, post, attempts };
+  }
+
+  const last = attempts[attempts.length - 1] || {};
+  return { ok: false, error: `AI returned no usable post after ${attempts.length} attempt(s): ${last.error || last.skipped || 'unknown'}`, attempts };
 }
