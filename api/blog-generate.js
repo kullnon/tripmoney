@@ -45,6 +45,18 @@ export default async function handler(req, res) {
       .is('consumed_at', null)
       .maybeSingle();
 
+    // A deliberate editorial "no post today" (decision_type 'skip', written by an editor or
+    // agent) is honoured and logged, so the Maestro OS silent-failure guard reads it as a
+    // decision (via /api/producer-status), never as a generator that ran and produced nothing.
+    if (editorDecision && editorDecision.decision_type === 'skip') {
+      await supabase
+        .from('editor_decisions')
+        .update({ consumed_at: new Date().toISOString() })
+        .eq('id', editorDecision.id);
+      console.log('[blog-generate] Editor decided: no post today — skipping');
+      return res.status(200).json({ ok: true, action: 'skipped_by_editor', decision_id: editorDecision.id });
+    }
+
     let keyword = null;
     let category = 'Budget';
     let decisionSource = 'fallback';
