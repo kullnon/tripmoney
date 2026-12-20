@@ -101,6 +101,20 @@ export default async function handler(req, res) {
         .eq('id', editorDecision.id);
     }
 
+    // Editor decided to REFRESH an existing post (decision_type 'refresh_post'): rewrite that
+    // post in place — same slug and URL, same published_at, new body and updated_at — instead
+    // of writing a new post that collides with the existing slug (code_queue #254).
+    const refreshSlug =
+      editorDecision && editorDecision.decision_type === 'refresh_post' && editorDecision.target_post_slug
+        ? String(editorDecision.target_post_slug)
+        : null;
+    if (refreshSlug && existingSlugs.includes(refreshSlug)) {
+      return await refreshExistingPost({ supabase, res, slug: refreshSlug, keyword, decisionSource });
+    }
+    if (refreshSlug) {
+      console.log(`[blog-generate] refresh target "${refreshSlug}" not found — writing a new post instead`);
+    }
+
     const author = AUTHORS[Math.floor(Math.random() * AUTHORS.length)];
 
     const prompt = `You are Marcus Chen, Travel Finance Editor at MyTripMoney.com — the travel expense tracker that handles multi-leg journeys, 100+ currencies, and real-world travel chaos. Your readers are travelers who care about getting the most out of their trip budget without obsessing over every dollar. Write a blog post optimized for the following long-tail keyword.
@@ -193,6 +207,103 @@ ARTICLE REQUIREMENTS:
     console.error('Blog generate error:', e);
     return res.status(500).json({ ok: false, error: `Server error: ${e?.message || String(e)}` });
   }
+}
+
+// ---------------------------------------------------------------------------
+// Refresh path: rewrite an existing post in place (slug, URL and published_at unchanged).
+// ---------------------------------------------------------------------------
+
+async function refreshExistingPost({ supabase, res, slug, keyword, decisionSource }) {
+  const { data: post, error: readError } = await supabase
+    .from('blog_posts')
+    .select('slug, title, excerpt, body_html, category, target_keyword')
+    .eq('slug', slug)
+    .maybeSingle();
+  if (readError || !post) {
+    console.error('[blog-generate] refresh read failed:', readError);
+    return res.status(500).json({ ok: false, action: 'refresh_failed', slug, error: 'Could not read the post to refresh' });
+  }
+
+  const targetKeyword = keyword || post.target_keyword || post.title;
+  const prompt = `You are Marcus Chen, Travel Finance Editor at MyTripMoney.com — the travel expense tracker that handles multi-leg journeys, 100+ currencies, and real-world travel chaos. Search data shows the existing post below ranks just outside the top 10 for its keyword. REFRESH it so it deserves to rank higher: update facts and numbers for 2026, tighten the structure, answer the searcher's question sooner, and keep what already works.
+
+TARGET KEYWORD: "${targetKeyword}"
+CATEGORY: ${post.category || 'Budget'}
+
+EXISTING TITLE: ${post.title}
+EXISTING BODY HTML:
+${post.body_html}
+
+Respond ONLY with valid JSON. No markdown fences, no preamble. Structure:
+{
+  "title": "SEO-optimized title (include the keyword naturally, 55-65 chars)",
+  "slug": "${slug}",
+  "excerpt": "Compelling meta description / excerpt (150-160 chars)",
+  "meta_title": "SEO title tag (include keyword, 55-65 chars)",
+  "meta_desc": "Meta description for search engines (150-160 chars)",
+  "tags": ["tag1", "tag2", "tag3", "tag4"],
+  "body_html": "<p>Full refreshed article HTML...</p>"
+}
+
+ARTICLE REQUIREMENTS:
+- 1200-1800 words
+- Semantic HTML: <h2>, <h3>, <p>, <ul>, <li>, <strong>, <em>
+- 3-5 <h2> sections with descriptive subheadings
+- Include the target keyword 3-5 times naturally
+- Keep at least ONE section on tracking expenses across multiple currencies / multiple legs / multiple cards
+- Keep every existing link that points to mytripmoney.com, and end with the same CTA: <p><strong>Stop guessing what you're spending abroad.</strong> MyTripMoney tracks every dollar across every currency and every leg of your trip — automatically. <a href="https://www.mytripmoney.com/auth">Start free →</a></p>
+- Tone: conversational, authoritative, friend-who-travels-a-lot — never preachy about money
+- Use 2026 when referencing the current year
+- DO NOT use the word "tapestry" or "nestled" or "embark"
+- DO NOT mention TropicAtlas or any other Maestro property
+- DO NOT include images or image tags`;
+
+  const gen = await generatePost(prompt);
+  if (!gen.ok) {
+    console.error('[blog-generate] refresh generation failed:', JSON.stringify(gen.attempts));
+    return res.status(500).json({ ok: false, action: 'refresh_failed', slug, error: gen.error, attempts: gen.attempts });
+  }
+  const parsed = gen.post;
+  if (!parsed.title || !parsed.body_html) {
+    return res.status(500).json({ ok: false, action: 'refresh_failed', slug, error: 'AI response missing required fields' });
+  }
+
+  // slug and published_at are deliberately not written: the URL never changes.
+  const { error: updateError } = await supabase
+    .from('blog_posts')
+    .update({
+      title: parsed.title,
+      excerpt: parsed.excerpt || post.excerpt || '',
+      body_html: parsed.body_html,
+      meta_title: parsed.meta_title || parsed.title,
+      meta_desc: parsed.meta_desc || parsed.excerpt || post.excerpt || '',
+      tags: parsed.tags || [],
+      updated_at: new Date().toISOString(),
+    })
+    .eq('slug', slug);
+  if (updateError) {
+    console.error('Supabase refresh update error:', updateError);
+    return res.status(500).json({ ok: false, action: 'refresh_failed', slug, error: 'Failed to save refreshed post' });
+  }
+
+  try {
+    await supabase.from('activity_feed').insert({
+      type: 'blog',
+      message: `Blog post refreshed: "${parsed.title}"`,
+    });
+  } catch (e) {
+    console.warn('[blog-generate] activity_feed insert failed:', e?.message || e);
+  }
+
+  return res.status(200).json({
+    ok: true,
+    action: 'refreshed',
+    slug,
+    title: parsed.title,
+    keyword: targetKeyword,
+    decision_source: decisionSource,
+    url: `https://www.mytripmoney.com/blog/${slug}`,
+  });
 }
 
 // ---------------------------------------------------------------------------
